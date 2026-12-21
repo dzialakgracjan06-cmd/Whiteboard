@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState, type MutableRefObject, type RefObject } from 'react';
-import type { RealtimeChannel } from '@supabase/supabase-js';
-import { supabase } from '../lib/supabase';
+import { openChannel, type RoomChannel } from './realtime';
 import {
-  PAGE_SIZE,
   type BoardTheme,
   type Camera,
   type LineStyle,
@@ -13,6 +11,15 @@ import {
 import { applyCamera } from './camera';
 import { paintPathTail } from './render';
 import { cloneStroke } from './selection';
+import {
+  deleteAllStrokes,
+  deleteStrokes,
+  fetchStrokes,
+  insertStrokes,
+  strokeFields,
+  updateStrokeGeometry,
+} from './strokesRepository';
+import { touchBoard } from './boardsRepository';
 
 export type HistoryEntry =
   | { type: 'add'; strokes: Stroke[] }
@@ -48,17 +55,9 @@ export function useBoardSync({
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
 
-  const channelRef = useRef<RealtimeChannel | null>(null);
+  const channelRef = useRef<RoomChannel | null>(null);
   const undoStackRef = useRef<HistoryEntry[]>([]);
   const redoStackRef = useRef<HistoryEntry[]>([]);
-
-  const touchBoardUpdatedAt = () => {
-    supabase
-      .from('boards')
-      .update({ updated_at: new Date().toISOString() })
-      .eq('id', roomId)
-      .then(() => {});
-  };
 
   const syncHistoryFlags = () => {
     setCanUndo(undoStackRef.current.length > 0);
@@ -73,82 +72,43 @@ export function useBoardSync({
   };
 
   const send = (event: string, payload: Record<string, unknown>) => {
-    const ch = channelRef.current;
-    if (ch && ch.state === 'joined') {
-      ch.send({ type: 'broadcast', event, payload });
-    }
+    channelRef.current?.send(event, payload);
   };
 
   const insertStrokeDb = (s: Stroke) => {
-    supabase
-      .from('strokes')
-      .insert({
-        room_id: roomId,
-        client_id: s.sid,
-        points: s.points,
-        color: s.color,
-        width: s.width,
-        style: s.style ?? 'solid',
-        highlighter: Boolean(s.highlighter),
-        shape: s.shape ?? null,
-      })
-      .then(({ error }) => {
-        if (error) {
-          console.error('Błąd zapisu kreski:', error);
-          setStatus(`Błąd zapisu: ${error.message}`.slice(0, 70));
-        } else {
-          touchBoardUpdatedAt();
-        }
-      });
+    insertStrokes(roomId, [s]).then((error) => {
+      if (error) {
+        console.error('Błąd zapisu kreski:', error);
+        setStatus(`Błąd zapisu: ${error.message}`.slice(0, 70));
+      } else {
+        touchBoard(roomId);
+      }
+    });
   };
 
   const insertManyStrokesDb = (list: Stroke[]) => {
     if (list.length === 0) return;
-    supabase
-      .from('strokes')
-      .insert(
-        list.map((s) => ({
-          room_id: roomId,
-          client_id: s.sid,
-          points: s.points,
-          color: s.color,
-          width: s.width,
-          style: s.style ?? 'solid',
-          highlighter: Boolean(s.highlighter),
-          shape: s.shape ?? null,
-        }))
-      )
-      .then(({ error }) => {
-        if (error) console.error('Błąd przywracania kresek:', error);
-        else touchBoardUpdatedAt();
-      });
+    insertStrokes(roomId, list).then((error) => {
+      if (error) console.error('Błąd przywracania kresek:', error);
+      else touchBoard(roomId);
+    });
   };
 
   const deleteStrokesDb = (sids: string[]) => {
     if (sids.length === 0) return;
-    supabase
-      .from('strokes')
-      .delete()
-      .eq('room_id', roomId)
-      .in('client_id', sids)
-      .then(({ error }) => {
-        if (error) console.error('Błąd usuwania kresek:', error);
-        else touchBoardUpdatedAt();
-      });
+    deleteStrokes(roomId, sids).then((error) => {
+      if (error) console.error('Błąd usuwania kresek:', error);
+      else touchBoard(roomId);
+    });
   };
 
   const updateTransformedDb = (list: Stroke[]) => {
     for (const s of list) {
-      supabase
-        .from('strokes')
-        .update({ points: s.points, shape: s.shape ?? null })
-        .eq('room_id', roomId)
-        .eq('client_id', s.sid)
-        .then(({ error }) => {
-          if (error) console.error('Błąd aktualizacji kształtu:', error);
-        });
+      updateStrokeGeometry(roomId, s).then((error) => {
+        if (error) console.error('Błąd aktualizacji kształtu:', error);
+      });
     }
-    touchBoardUpdatedAt();
+    touchBoard(roomId);
   };
 
   const saveStrokeToDb = (s: Stroke) => {
@@ -162,15 +122,7 @@ export function useBoardSync({
     for (const s of copies) {
       knownRef.current.add(s.sid);
       strokesRef.current.push(s);
-      send('end', {
-        sid: s.sid,
-        color: s.color,
-        width: s.width,
-        style: s.style ?? 'solid',
-        highlighter: Boolean(s.highlighter),
-        shape: s.shape ?? null,
-        points: s.points,
-      });
+      send('end', { sid: s.sid, ...strokeFields(s) });
     }
     pushHistory({ type: 'add', strokes: copies.map((s) => cloneStroke(s)) });
     scheduleRedraw();
@@ -228,15 +180,7 @@ export function useBoardSync({
         knownRef.current.add(s.sid);
         strokesRef.current.push(cloneStroke(s));
       }
-      send('end', {
-        sid: s.sid,
-        color: s.color,
-        width: s.width,
-        style: s.style ?? 'solid',
-        highlighter: Boolean(s.highlighter),
-        shape: s.shape ?? null,
-        points: s.points,
-      });
+      send('end', { sid: s.sid, ...strokeFields(s) });
     }
     scheduleRedraw();
     insertManyStrokesDb(list);
@@ -291,9 +235,9 @@ export function useBoardSync({
     syncHistoryFlags();
     scheduleRedraw();
     send('clear', {});
-    const { error } = await supabase.from('strokes').delete().eq('room_id', roomId);
+    const error = await deleteAllStrokes(roomId);
     if (error) console.error('Błąd czyszczenia:', error);
-    else touchBoardUpdatedAt();
+    else touchBoard(roomId);
   };
 
   useEffect(() => {
@@ -308,34 +252,14 @@ export function useBoardSync({
     scheduleRedraw();
 
     const loadHistory = async () => {
-      const fromDb: Stroke[] = [];
-      for (let from = 0; ; from += PAGE_SIZE) {
-        const { data, error } = await supabase
-          .from('strokes')
-          .select('id, client_id, points, color, width, style, highlighter, shape')
-          .eq('room_id', roomId)
-          .order('id', { ascending: true })
-          .range(from, from + PAGE_SIZE - 1);
-        if (cancelled) return;
-        if (error) {
-          console.error('Błąd pobierania z Supabase:', error);
-          setStatus(`Błąd bazy: ${error.message}`.slice(0, 70));
-          return;
-        }
-        for (const row of data) {
-          fromDb.push({
-            sid: row.client_id ?? `db-${row.id}`,
-            points: row.points,
-            color: row.color,
-            width: row.width,
-            style: (row.style as LineStyle) ?? 'solid',
-            highlighter: Boolean(row.highlighter),
-            shape: (row.shape as ShapeMeta) ?? undefined,
-          });
-        }
-        if (data.length < PAGE_SIZE) break;
+      const result = await fetchStrokes(roomId, () => cancelled);
+      if (!result || cancelled) return;
+      const { strokes: fromDb, error } = result;
+      if (error) {
+        console.error('Błąd pobierania z Supabase:', error);
+        setStatus(`Błąd bazy: ${error.message}`.slice(0, 70));
+        return;
       }
-      if (cancelled) return;
       const dbIds = new Set(fromDb.map((s) => s.sid));
       const extra = strokesRef.current.filter((s) => !dbIds.has(s.sid));
       strokesRef.current = [...fromDb, ...extra];
@@ -345,118 +269,115 @@ export function useBoardSync({
 
     loadHistory();
 
-    const channel = supabase.channel(`board:${roomId}`, {
-      config: { broadcast: { self: false } },
-    });
-    channelRef.current = channel;
-
-    channel
-      .on('broadcast', { event: 'seg' }, ({ payload }) => {
-        const { sid, color, width, style, highlighter, pts } = payload as {
-          sid: string;
-          color: string;
-          width: number;
-          style?: LineStyle;
-          highlighter?: boolean;
-          pts: Point[];
-        };
-        const resolvedStyle = style ?? 'solid';
-        const isHl = Boolean(highlighter);
-        let s = liveRef.current.get(sid);
-        if (!s) {
-          s = { sid, color, width, style: resolvedStyle, highlighter: isHl, points: [] };
-          liveRef.current.set(sid, s);
-        }
-        const prevLen = s.points.length;
-        s.points.push(...(prevLen ? pts.slice(1) : pts));
-
-        if (resolvedStyle === 'solid' && !isHl) {
-          const ctx = canvasRef.current?.getContext('2d');
-          if (ctx) {
-            applyCamera(ctx, cameraRef.current, dprRef.current);
-            paintPathTail(ctx, s.points, prevLen, color, width, themeRef?.current ?? 'light', false);
+    const channel = openChannel(
+      `board:${roomId}`,
+      {
+        seg: (payload) => {
+          const { sid, color, width, style, highlighter, pts } = payload as {
+            sid: string;
+            color: string;
+            width: number;
+            style?: LineStyle;
+            highlighter?: boolean;
+            pts: Point[];
+          };
+          const resolvedStyle = style ?? 'solid';
+          const isHl = Boolean(highlighter);
+          let s = liveRef.current.get(sid);
+          if (!s) {
+            s = { sid, color, width, style: resolvedStyle, highlighter: isHl, points: [] };
+            liveRef.current.set(sid, s);
           }
-        } else {
+          const prevLen = s.points.length;
+          s.points.push(...(prevLen ? pts.slice(1) : pts));
+
+          if (resolvedStyle === 'solid' && !isHl) {
+            const ctx = canvasRef.current?.getContext('2d');
+            if (ctx) {
+              applyCamera(ctx, cameraRef.current, dprRef.current);
+              paintPathTail(ctx, s.points, prevLen, color, width, themeRef?.current ?? 'light', false);
+            }
+          } else {
+            scheduleRedraw();
+          }
+        },
+        end: (payload) => {
+          const { sid, color, width, style, highlighter, shape, points } = payload as {
+            sid: string;
+            color: string;
+            width: number;
+            style?: LineStyle;
+            highlighter?: boolean;
+            shape?: ShapeMeta | null;
+            points: Point[];
+          };
+          liveRef.current.delete(sid);
+          if (!knownRef.current.has(sid)) {
+            knownRef.current.add(sid);
+            strokesRef.current.push({
+              sid,
+              color,
+              width,
+              style: style ?? 'solid',
+              highlighter: Boolean(highlighter),
+              shape: shape ?? undefined,
+              points,
+            });
+          }
           scheduleRedraw();
-        }
-      })
-      .on('broadcast', { event: 'end' }, ({ payload }) => {
-        const { sid, color, width, style, highlighter, shape, points } = payload as {
-          sid: string;
-          color: string;
-          width: number;
-          style?: LineStyle;
-          highlighter?: boolean;
-          shape?: ShapeMeta | null;
-          points: Point[];
-        };
-        liveRef.current.delete(sid);
-        if (!knownRef.current.has(sid)) {
-          knownRef.current.add(sid);
-          strokesRef.current.push({
-            sid,
-            color,
-            width,
-            style: style ?? 'solid',
-            highlighter: Boolean(highlighter),
-            shape: shape ?? undefined,
-            points,
-          });
-        }
-        scheduleRedraw();
-      })
-      .on('broadcast', { event: 'transform' }, ({ payload }) => {
-        const { items } = payload as {
-          items: { sid: string; points: Point[]; shape?: ShapeMeta | null }[];
-        };
-        const byId = new Map(items.map((it) => [it.sid, it]));
-        for (const s of strokesRef.current) {
-          const it = byId.get(s.sid);
-          if (it) {
-            s.points = it.points;
-            s.shape = it.shape ?? undefined;
-            s.bb = undefined;
+        },
+        transform: (payload) => {
+          const { items } = payload as {
+            items: { sid: string; points: Point[]; shape?: ShapeMeta | null }[];
+          };
+          const byId = new Map(items.map((it) => [it.sid, it]));
+          for (const s of strokesRef.current) {
+            const it = byId.get(s.sid);
+            if (it) {
+              s.points = it.points;
+              s.shape = it.shape ?? undefined;
+              s.bb = undefined;
+            }
           }
-        }
-        scheduleRedraw();
-      })
-      .on('broadcast', { event: 'erase' }, ({ payload }) => {
-        const { sids } = payload as { sids: string[] };
-        const toRemove = new Set(sids);
-        strokesRef.current = strokesRef.current.filter((s) => !toRemove.has(s.sid));
-        for (const sid of sids) knownRef.current.delete(sid);
-        scheduleRedraw();
-      })
-      .on('broadcast', { event: 'cancel' }, ({ payload }) => {
-        liveRef.current.delete((payload as { sid: string }).sid);
-        scheduleRedraw();
-      })
-      .on('broadcast', { event: 'clear' }, () => {
-        strokesRef.current = [];
-        knownRef.current.clear();
-        liveRef.current.clear();
-        undoStackRef.current = [];
-        redoStackRef.current = [];
-        syncHistoryFlags();
-        scheduleRedraw();
-      });
-
-    const timer = window.setTimeout(() => {
-      if (cancelled || channelRef.current !== channel) return;
-      channel.subscribe((st) => {
-        if (cancelled || channelRef.current !== channel) return;
-        if (st === 'SUBSCRIBED') {
-          setStatus('Połączono');
-        } else if (st === 'CHANNEL_ERROR' || st === 'TIMED_OUT' || st === 'CLOSED') {
-          setStatus('Brak połączenia...');
-        }
-      });
-    }, 50);
+          scheduleRedraw();
+        },
+        erase: (payload) => {
+          const { sids } = payload as { sids: string[] };
+          const toRemove = new Set(sids);
+          strokesRef.current = strokesRef.current.filter((s) => !toRemove.has(s.sid));
+          for (const sid of sids) knownRef.current.delete(sid);
+          scheduleRedraw();
+        },
+        cancel: (payload) => {
+          liveRef.current.delete((payload as { sid: string }).sid);
+          scheduleRedraw();
+        },
+        clear: () => {
+          strokesRef.current = [];
+          knownRef.current.clear();
+          liveRef.current.clear();
+          undoStackRef.current = [];
+          redoStackRef.current = [];
+          syncHistoryFlags();
+          scheduleRedraw();
+        },
+      },
+      {
+        delayMs: 50,
+        onStatus: (st) => {
+          if (st === 'SUBSCRIBED') {
+            setStatus('Połączono');
+          } else if (st === 'CHANNEL_ERROR' || st === 'TIMED_OUT' || st === 'CLOSED') {
+            setStatus('Brak połączenia...');
+          }
+        },
+      }
+    );
+    channelRef.current = channel;
 
     return () => {
       cancelled = true;
-      clearTimeout(timer);
-      supabase.removeChannel(channel);
+      channel.close();
       if (channelRef.current === channel) channelRef.current = null;
     };
   }, [roomId]);

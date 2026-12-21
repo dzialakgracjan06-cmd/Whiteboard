@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import { supabase } from '../lib/supabase';
+import { deleteBoardRow, fetchBoards, insertBoard, updateBoard } from '../board/boardsRepository';
+import { deleteAllItems } from '../board/itemsRepository';
+import { deleteAllStrokes, fetchPreviewStrokes } from '../board/strokesRepository';
 import { newId, type BoardTheme, type PaperPattern, type Point } from '../types';
 
 export type BoardRecord = {
@@ -93,10 +95,7 @@ export function BoardsDashboard({ onOpenBoard }: BoardsDashboardProps) {
 
   const loadBoardsAndPreviews = async () => {
     setLoading(true);
-    const { data, error } = await supabase
-      .from('boards')
-      .select('*')
-      .order('updated_at', { ascending: false });
+    const { data, error } = await fetchBoards();
 
     if (!error && data) {
       const list = data as BoardRecord[];
@@ -104,12 +103,7 @@ export function BoardsDashboard({ onOpenBoard }: BoardsDashboardProps) {
 
       if (list.length > 0) {
         const ids = list.map((b) => b.id);
-        const { data: strokeRows } = await supabase
-          .from('strokes')
-          .select('room_id, points, color, width')
-          .in('room_id', ids)
-          .order('id', { ascending: true })
-          .limit(3000);
+        const { data: strokeRows } = await fetchPreviewStrokes(ids);
 
         if (strokeRows) {
           const grouped: Record<string, PreviewStroke[]> = {};
@@ -179,8 +173,7 @@ export function BoardsDashboard({ onOpenBoard }: BoardsDashboardProps) {
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
-    const { error } = await supabase.from('boards').insert({
-      id,
+    const { error } = await insertBoard(id, {
       title: newBoard.title,
       student_name: newBoard.student_name,
       theme: tpl.theme,
@@ -231,8 +224,7 @@ export function BoardsDashboard({ onOpenBoard }: BoardsDashboardProps) {
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       };
-      const { error } = await supabase.from('boards').insert({
-        id,
+      const { error } = await insertBoard(id, {
         title: cleanTitle,
         student_name: cleanStudent,
         theme,
@@ -246,16 +238,12 @@ export function BoardsDashboard({ onOpenBoard }: BoardsDashboardProps) {
         alert(`Błąd tworzenia tablicy: ${error.message}`);
       }
     } else if (modalMode === 'edit' && editingBoardId) {
-      const { error } = await supabase
-        .from('boards')
-        .update({
-          title: cleanTitle,
-          student_name: cleanStudent,
-          theme,
-          paper,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', editingBoardId);
+      const { error } = await updateBoard(editingBoardId, {
+        title: cleanTitle,
+        student_name: cleanStudent,
+        theme,
+        paper,
+      });
       setSaving(false);
       if (!error) {
         setBoards((prev) =>
@@ -287,9 +275,9 @@ export function BoardsDashboard({ onOpenBoard }: BoardsDashboardProps) {
     e.stopPropagation();
     setMenuOpenId(null);
     if (!window.confirm(`Usunąć tablicę „${board.title}” wraz ze wszystkimi notatkami?`)) return;
-    await supabase.from('strokes').delete().eq('room_id', board.id);
-    await supabase.from('board_items').delete().eq('room_id', board.id);
-    await supabase.from('boards').delete().eq('id', board.id);
+    await deleteAllStrokes(board.id);
+    await deleteAllItems(board.id);
+    await deleteBoardRow(board.id);
     setBoards((prev) => prev.filter((b) => b.id !== board.id));
   };
 

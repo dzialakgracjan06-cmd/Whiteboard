@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import type { RealtimeChannel } from '@supabase/supabase-js';
 import {
   MAX_DPR,
   WORLD_HEIGHT,
@@ -12,7 +11,8 @@ import {
   type Point,
   type Stroke,
 } from './types';
-import { supabase } from './lib/supabase';
+import { openChannel, type RoomChannel } from './board/realtime';
+import { fetchBoardMeta, updateBoard } from './board/boardsRepository';
 import { renderScene, type EraserCursor } from './board/render';
 import {
   cloneStroke,
@@ -86,11 +86,7 @@ export default function App() {
       setBoardMeta({ title: '', theme: 'light', paper: 'grid', pages: DEFAULT_PAGES });
       return;
     }
-    supabase
-      .from('boards')
-      .select('title, student_name, theme, paper, pages')
-      .eq('id', urlState.roomId)
-      .maybeSingle()
+    fetchBoardMeta(urlState.roomId)
       .then(({ data }) => {
         if (data) {
           const parsedPages =
@@ -319,7 +315,7 @@ function BoardWorkspace({
   const rafRef = useRef<number | null>(null);
   const vertexEditModeRef = useRef(vertexEditMode);
   vertexEditModeRef.current = vertexEditMode;
-  const pagesChannelRef = useRef<RealtimeChannel | null>(null);
+  const pagesChannelRef = useRef<RoomChannel | null>(null);
 
   const debugElRef = useRef<HTMLPreElement | null>(null);
   const debugLines = useRef<string[]>([]);
@@ -490,20 +486,19 @@ function BoardWorkspace({
   });
 
   useEffect(() => {
-    const channel = supabase
-      .channel(`board-pages:${roomId}`)
-      .on('broadcast', { event: 'pages_updated' }, ({ payload }) => {
+    const channel = openChannel(`board-pages:${roomId}`, {
+      pages_updated: (payload) => {
         const incoming = (payload as { pages?: BoardPage[] }).pages;
         if (Array.isArray(incoming) && incoming.length > 0) {
           setPages(incoming);
         }
-      })
-      .subscribe();
+      },
+    });
 
     pagesChannelRef.current = channel;
     return () => {
       pagesChannelRef.current = null;
-      supabase.removeChannel(channel);
+      channel.close();
     };
   }, [roomId]);
 
@@ -511,15 +506,8 @@ function BoardWorkspace({
     setPages(updatedPages);
     pagesRef.current = updatedPages;
     scheduleRedraw();
-    pagesChannelRef.current?.send({
-      type: 'broadcast',
-      event: 'pages_updated',
-      payload: { pages: updatedPages },
-    });
-    await supabase
-      .from('boards')
-      .update({ pages: updatedPages, updated_at: new Date().toISOString() })
-      .eq('id', roomId);
+    pagesChannelRef.current?.sendAlways('pages_updated', { pages: updatedPages });
+    await updateBoard(roomId, { pages: updatedPages });
   };
 
   const jumpToPage = (index: number) => {

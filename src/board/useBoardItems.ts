@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type { RealtimeChannel } from '@supabase/supabase-js';
-import { supabase } from '../lib/supabase';
+import { openChannel, type RoomChannel } from './realtime';
+import { deleteItemRow, fetchItems, insertItem, updateItemRow } from './itemsRepository';
 import {
   FONT_FAMILIES,
   WORLD_HEIGHT,
@@ -55,7 +55,7 @@ export function useBoardItems(
   const [items, setItems] = useState<BoardItem[]>([]);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
-  const channelRef = useRef<RealtimeChannel | null>(null);
+  const channelRef = useRef<RoomChannel | null>(null);
   const persistTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   const onErrorRef = useRef(onError);
@@ -70,11 +70,7 @@ export function useBoardItems(
     setSelectedItemId(null);
     setEditingItemId(null);
 
-    supabase
-      .from('board_items')
-      .select('*')
-      .eq('room_id', roomId)
-      .order('created_at', { ascending: true })
+    fetchItems(roomId)
       .then(({ data, error }) => {
         if (error) {
           reportError('Nie wczytano pól tekstowych i obrazów', error);
@@ -83,11 +79,8 @@ export function useBoardItems(
         if (data) setItems(data as BoardItem[]);
       });
 
-    const channel = supabase
-      .channel(`board-items:${roomId}`, {
-        config: { broadcast: { self: false } },
-      })
-      .on('broadcast', { event: 'item_upsert' }, ({ payload }) => {
+    const channel = openChannel(`board-items:${roomId}`, {
+      item_upsert: (payload) => {
         const incoming = payload as BoardItem;
         setItems((prev) => {
           const exists = prev.some((it) => it.id === incoming.id);
@@ -95,27 +88,24 @@ export function useBoardItems(
             ? prev.map((it) => (it.id === incoming.id ? incoming : it))
             : [...prev, incoming];
         });
-      })
-      .on('broadcast', { event: 'item_delete' }, ({ payload }) => {
+      },
+      item_delete: (payload) => {
         const { id } = payload as { id: string };
         setItems((prev) => prev.filter((it) => it.id !== id));
         setSelectedItemId((cur) => (cur === id ? null : cur));
         setEditingItemId((cur) => (cur === id ? null : cur));
-      })
-      .subscribe();
+      },
+    });
 
     channelRef.current = channel;
     return () => {
-      supabase.removeChannel(channel);
+      channel.close();
       channelRef.current = null;
     };
   }, [roomId]);
 
   const broadcastItem = (item: BoardItem) => {
-    const ch = channelRef.current;
-    if (ch && ch.state === 'joined') {
-      ch.send({ type: 'broadcast', event: 'item_upsert', payload: item });
-    }
+    channelRef.current?.send('item_upsert', item);
   };
 
   const createTextAt = async (worldX: number, worldY: number, defaultColor = '#18181b') => {
@@ -143,7 +133,7 @@ export function useBoardItems(
     setSelectedItemId(item.id);
     setEditingItemId(item.id);
     broadcastItem(item);
-    const { error } = await supabase.from('board_items').insert(item);
+    const { error } = await insertItem(item);
     if (error) reportError('Nie zapisano pola tekstowego', error);
   };
 
@@ -173,7 +163,7 @@ export function useBoardItems(
     setSelectedItemId(item.id);
     setEditingItemId(null);
     broadcastItem(item);
-    const { error } = await supabase.from('board_items').insert(item);
+    const { error } = await insertItem(item);
     if (error) reportError('Nie zapisano obrazu', error);
   };
 
@@ -194,7 +184,7 @@ export function useBoardItems(
 
       const timer = window.setTimeout(async () => {
         persistTimersRef.current.delete(id);
-        const { error } = await supabase.from('board_items').update(patch).eq('id', id);
+        const { error } = await updateItemRow(id, patch);
         if (error) reportError('Nie zapisano zmian', error);
       }, 150);
 
@@ -206,11 +196,8 @@ export function useBoardItems(
     setItems((prev) => prev.filter((it) => it.id !== id));
     setSelectedItemId((cur) => (cur === id ? null : cur));
     setEditingItemId((cur) => (cur === id ? null : cur));
-    const ch = channelRef.current;
-    if (ch && ch.state === 'joined') {
-      ch.send({ type: 'broadcast', event: 'item_delete', payload: { id } });
-    }
-    const { error } = await supabase.from('board_items').delete().eq('id', id);
+    channelRef.current?.send('item_delete', { id });
+    const { error } = await deleteItemRow(id);
     if (error) reportError('Nie usunięto z bazy', error);
   };
 
