@@ -28,10 +28,16 @@ import {
   type ActiveTool,
 } from './board/usePointerInput';
 import { BoardItemsLayer } from './ui/BoardItemsLayer';
-import { BoardsDashboard, type BoardRecord } from './ui/BoardsDashboard';
+import { BoardsDashboard, type BoardRecord } from './ui/dashboard/BoardsDashboard';
 import { PagesNavigator } from './ui/PagesNavigator';
 import { RadialMenu } from './ui/RadialMenu';
-import { Toolbar, type SavedSnippet } from './ui/Toolbar';
+import { Toolbar } from './ui/Toolbar';
+
+type SavedSnippet = {
+  id: string;
+  name: string;
+  strokes: Stroke[];
+};
 
 const DEFAULT_PAGES: BoardPage[] = [{ id: 'p1', title: 'Strona 1' }];
 
@@ -619,9 +625,9 @@ function BoardWorkspace({
     const cam = cameraRef.current;
     const centerX = (-cam.x + window.innerWidth / 2) / cam.scale;
     const centerY = (-cam.y + window.innerHeight / 2) / cam.scale;
-    const placed = snippet.strokes.map((s) => cloneStroke(s, true, centerX, centerY));
+    const placed = snippet.strokes.map((s: Stroke) => cloneStroke(s, true, centerX, centerY));
     pasteNewStrokes(placed);
-    selectedIdsRef.current = new Set(placed.map((s) => s.sid));
+    selectedIdsRef.current = new Set(placed.map((s: Stroke) => s.sid));
     selectedGroupItemIdsRef.current.clear();
     setSelectedItemId(null);
     setEditingItemId(null);
@@ -826,7 +832,6 @@ function BoardWorkspace({
         width={width}
         lineStyle={lineStyle}
         stabilization={stabilization}
-        shapeSnap={shapeSnap}
         highlighterColor={highlighterColor}
         highlighterWidth={highlighterWidth}
         eraserRadius={eraserRadius}
@@ -875,17 +880,20 @@ function BoardWorkspace({
         }}
         onInsertShape={handleInsertShape}
         onSaveSnippet={handleSaveSnippet}
-        onInsertSnippet={handleInsertSnippet}
+        onInsertSnippet={(id) => {
+          const snippet = snippets.find((savedSnippet) => savedSnippet.id === id);
+          if (snippet) handleInsertSnippet(snippet);
+        }}
         onDeleteSnippet={handleDeleteSnippet}
         onUploadImageFile={(file) => {
           setIsTextMode(false);
           addImageFromBlob(file);
         }}
-        onSelectColor={(c, keepTool) => {
+        onSelectColor={(c) => {
           setIsTextMode(false);
           setSelectedItemId(null);
           setEditingItemId(null);
-          if (!keepTool) setActiveTool('pen');
+          setActiveTool('pen');
           setColor(c);
         }}
         onUpdatePaletteSlot={handleUpdatePaletteSlot}
