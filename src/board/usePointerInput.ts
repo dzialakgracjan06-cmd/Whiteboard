@@ -21,6 +21,7 @@ import { strokeHitsCircle } from './hitTest';
 import { paintPath, paintPathTail, type EraserCursor } from './render';
 import {
   cloneStroke,
+  extractShapeVertices,
   getSelectionBBox,
   hitTestHandle,
   hitTestRotateHandle,
@@ -785,16 +786,67 @@ export function usePointerInput({
       }
 
       if (lassoModeRef.current === 'dragging-vertex' && activeVertexRef.current) {
-        const { sid, index } = activeVertexRef.current;
-        const target = strokesRef.current.find((s) => s.sid === sid);
-        if (target) {
-          const clampedP = clampToSheet(p);
-          updateSingleShapeVertex(target, index, clampedP);
-          onSelectionTransform?.();
-          scheduleRedraw();
+      const { sid, index } = activeVertexRef.current;
+      const target = strokesRef.current.find((s) => s.sid === sid);
+      if (target) {
+        const clampedP = clampToSheet(p);
+        let snapped: Point = clampedP;
+        const guides: SnapGuide[] = [];
+
+        if (toolRef.current.shapeSnap) {
+          const verts = extractShapeVertices(target).vertices;
+          const snapTol = 12 / cameraRef.current.scale;
+          let snappedX = false;
+          let snappedY = false;
+
+          for (let i = 0; i < verts.length; i++) {
+            if (i === index) continue;
+            const other = verts[i];
+
+            if (!snappedX && Math.abs(clampedP.x - other.x) <= snapTol) {
+              snapped = { ...snapped, x: other.x };
+              snappedX = true;
+              guides.push({
+                from: { x: other.x, y: Math.min(other.y, snapped.y) - 40 },
+                to: { x: other.x, y: Math.max(other.y, snapped.y) + 40 },
+              });
+            }
+            if (!snappedY && Math.abs(clampedP.y - other.y) <= snapTol) {
+              snapped = { ...snapped, y: other.y };
+              snappedY = true;
+              guides.push({
+                from: { x: Math.min(other.x, snapped.x) - 40, y: other.y },
+                to: { x: Math.max(other.x, snapped.x) + 40, y: other.y },
+              });
+            }
+          }
+
+          if (!snappedX && !snappedY && verts.length >= 2) {
+            const anchor = verts[(index - 1 + verts.length) % verts.length];
+            const dx = clampedP.x - anchor.x;
+            const dy = clampedP.y - anchor.y;
+            const len = Math.hypot(dx, dy);
+            if (len >= 12) {
+              const angle = Math.atan2(dy, dx);
+              const step = Math.PI / 4;
+              const nearest = Math.round(angle / step) * step;
+              if (Math.abs(angle - nearest) <= (6 * Math.PI) / 180) {
+                snapped = clampToSheet({
+                  x: round1(anchor.x + Math.cos(nearest) * len),
+                  y: round1(anchor.y + Math.sin(nearest) * len),
+                });
+              }
+            }
+          }
         }
-        return;
+
+        snapGuidesRef.current = guides;
+        updateSingleShapeVertex(target, index, snapped);
+        onSelectionTransform?.();
+        scheduleRedraw();
       }
+      return;
+}
 
       if (lassoModeRef.current === 'rotating' && rotatePivotRef.current) {
         const pivot = rotatePivotRef.current;
